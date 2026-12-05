@@ -1,20 +1,23 @@
-"""FreshSync web UI: a thin Streamlit layer over the same engine the CLI uses.
+"""FreshSync web UI: results first.
 
     streamlit run app/streamlit_app.py
 
-Three steps: Upload -> Review matches -> Apply & download. All matching, review
-resolution, writing and verification happen in ``freshsync.pipeline``; this file
-only collects input and renders results.
+On first load the bundled sample is matched automatically and the results are shown
+straight away. Own files can be run from the sidebar. The UI is a thin layer over
+``freshsync.pipeline``: all matching, review resolution, writing and verification happen
+in the engine; this file only renders results and collects reviewer decisions.
 """
 from __future__ import annotations
 
+import copy
+import re
 import shutil
 import sys
 import tempfile
+from datetime import datetime
 from html import escape
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,340 +26,553 @@ if str(ROOT / "src") not in sys.path:  # works without `pip install -e .`
 
 from freshsync.config import load_settings  # noqa: E402
 from freshsync.errors import FreshSyncError, IntegrityError  # noqa: E402
-from freshsync.models import Decision  # noqa: E402
-from freshsync.pipeline import REVIEW_CHOICES, Analysis, ReviewerChoice, analyze, execute  # noqa: E402
+from freshsync.models import Decision, Severity  # noqa: E402
+from freshsync.pipeline import ReviewerChoice, RowResult, RunResult, analyze, execute  # noqa: E402
+from freshsync.quality import collapse_issues  # noqa: E402
 
 SAMPLE_PRODUCTS = ROOT / "data" / "input" / "Product Details XL.xls"
 SAMPLES = {
-    "Farmer extract (given)": ROOT / "data" / "input" / "Farmer Extract XL.xls",
-    "Edge cases (typos, duplicates, bad values)": ROOT / "data" / "samples" / "farmer_edge_cases.xlsx",
+    "given": ("Given farmer extract", ROOT / "data" / "input" / "Farmer Extract XL.xls"),
+    "edge": ("Edge cases (typos, duplicates, bad values)", ROOT / "data" / "samples" / "farmer_edge_cases.xlsx"),
 }
-PENDING = "Leave pending"
-STEPS = ["Upload", "Review matches", "Apply & download"]
+TAGLINE = ("Matches farmer deliveries to the catalogue — even when names differ — and updates price, MRP "
+           "and stock with a verified audit trail.")
+REJECT = "Reject (do not apply)"
 
-st.set_page_config(page_title="FreshSync", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="FreshSync", layout="wide", initial_sidebar_state="expanded")
 st.markdown(f"<style>{(Path(__file__).parent / 'style.css').read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 ss = st.session_state
-ss.setdefault("step", 0)
 
 
 # ---------------------------------------------------------------------------
-# small render helpers
+# workspace and runs (per session: never writes to the repository)
 # ---------------------------------------------------------------------------
-def label(text: str, note: str | None = None) -> None:
-    st.markdown(f'<div class="fs-label">{escape(text)}</div>', unsafe_allow_html=True)
-    if note:
-        st.markdown(f'<div class="fs-note">{escape(note)}</div>', unsafe_allow_html=True)
-
-
-def chip(decision: str) -> str:
-    return f'<span class="fs-chip {decision.lower()}">{escape(decision)}</span>'
-
-
-def header(analysis: Analysis | None) -> None:
-    kpis = ""
-    if analysis is not None:
-        c = analysis.counts()
-        issues = sum(1 for i in analysis.issues if i.severity.value != "INFO")
-        items = [("Farmer rows", len(analysis.results), ""), ("Auto", c["AUTO"], "auto"),
-                 ("Review", c["REVIEW"], "review"), ("Unmatched", c["UNMATCHED"], "unmatched"),
-                 ("Issues", issues, "")]
-        kpis = "".join(f'<div class="fs-kpi {cls}"><div class="v">{v}</div><div class="l">{escape(k)}</div></div>'
-                       for k, v, cls in items)
-    st.markdown(
-        f'<div class="fs-header"><div class="fs-brand"><div class="fs-wordmark">Fresh<span>Sync</span></div>'
-        f'<div class="fs-tagline">Catalogue update engine</div></div><div class="fs-kpis">{kpis}</div></div>',
-        unsafe_allow_html=True)
-
-
-def stepper(active: int) -> None:
-    parts = []
-    for i, name in enumerate(STEPS):
-        cls = "active" if i == active else ("done" if i < active else "")
-        parts.append(f'<div class="fs-step {cls}"><b>{i + 1}</b>{escape(name)}</div>')
-    st.markdown(f'<div class="fs-steps">{"".join(parts)}</div>', unsafe_allow_html=True)
-
-
-def decision_style(value: str) -> str:
-    colours = {"AUTO": ("#E4F1EA", "#1F5E46"), "REVIEW": ("#FBF0DA", "#8A6D1F"), "UNMATCHED": ("#F4E4E2", "#8E3B33")}
-    if value in colours:
-        bg, fg = colours[value]
-        return f"background-color: {bg}; color: {fg}; font-weight: 600"
-    return ""
-
-
-def go(step: int) -> None:
-    ss.step = step
-
-
 def session_dir(name: str) -> Path:
-    """Per-session temporary workspace (config copy, ledger, uploads, outputs): never writes to the repo,
-    so repeated demo runs by different visitors always start clean."""
+    """Per-session temporary workspace: config copy (learned aliases), uploads, run folders."""
     if "workdir" not in ss:
         base = Path(tempfile.mkdtemp(prefix="freshsync_session_"))
-        shutil.copytree(ROOT / "config", base / "config")   # learned aliases stay in this session
-        for sub in ("state", "uploads", "out"):
+        shutil.copytree(ROOT / "config", base / "config")
+        for sub in ("uploads", "runs"):
             (base / sub).mkdir()
         ss.workdir = base
     return ss.workdir / name
 
 
+def fresh_run_dirs() -> tuple[Path, Path]:
+    """New output + ledger folders. Every run rebuilds the catalogue from the original input,
+    so each gets its own ledger and stock is never counted twice."""
+    base = Path(tempfile.mkdtemp(dir=session_dir("runs")))
+    return base / "out", base / "state"
+
+
+@st.cache_resource(show_spinner=False)
+def cached_sample_run(sample: str) -> RunResult:
+    """Run the bundled sample once per server. The engine object holds a local function and
+    cannot be pickled, so it is cached as a resource and every session works on a deep copy."""
+    base = Path(tempfile.mkdtemp(prefix="freshsync_sample_"))
+    shutil.copytree(ROOT / "config", base / "config")
+    settings = load_settings(base / "config")
+    analysis = analyze(SAMPLE_PRODUCTS, SAMPLES[sample][1], settings, state_dir=base / "state")
+    return execute(analysis, base / "out", state_dir=base / "state", source="ui")
+
+
+def adopt(result: RunResult) -> RunResult:
+    """Session-private copy of a cached run (the read-only engine and catalogue are shared)."""
+    a = result.analysis
+    mine = copy.deepcopy(result, {id(a.engine): a.engine, id(a.catalogue_data): a.catalogue_data})
+    mine.analysis.settings.config_dir = session_dir("config")  # learned aliases stay in this session
+    return mine
+
+
+def load_sample(sample: str) -> None:
+    ss.run = adopt(cached_sample_run(sample))
+    ss.decisions, ss.run_error = {}, None
+
+
+def load_uploads(products, farmer) -> None:  # noqa: ANN001 - Streamlit UploadedFile
+    folder = Path(tempfile.mkdtemp(dir=session_dir("uploads")))
+    paths = []
+    for up in (products, farmer):
+        path = folder / Path(up.name).name
+        path.write_bytes(up.getvalue())
+        paths.append(path)
+    out, state = fresh_run_dirs()
+    analysis = analyze(paths[0], paths[1], load_settings(session_dir("config")), state_dir=state)
+    ss.run = execute(analysis, out, state_dir=state, source="ui")
+    ss.decisions, ss.run_error = {}, None
+
+
+def approve(key: str, labels: list[str], indexes: list[int]) -> None:
+    """Apply a reviewer decision: rebuild the catalogue with AUTO rows + all decisions so far."""
+    pick = ss.get(f"pick_{css_key(key)}")
+    if pick is None:
+        return
+    choice = ReviewerChoice("reject") if pick == REJECT else ReviewerChoice("approve", option=indexes[labels.index(pick)])
+    ss.decisions[key] = choice
+    out, state = fresh_run_dirs()
+    try:
+        ss.run = execute(ss.run.analysis, out, state_dir=state, decisions=dict(ss.decisions), source="ui")
+        ss.run_error = None
+    except (IntegrityError, FreshSyncError) as exc:
+        ss.run_error = str(exc)
+
+
+if "run" not in ss:
+    load_sample("given")
+
+
 # ---------------------------------------------------------------------------
-# step 1: upload
+# formatting helpers
 # ---------------------------------------------------------------------------
-def save_upload(upload, folder: Path) -> Path:
-    path = folder / Path(upload.name).name
-    path.write_bytes(upload.getvalue())
-    return path
+def q(v: object) -> str:
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return f"{v:,}" if isinstance(v, int) else f"{v:,.2f}".rstrip("0").rstrip(".")
+    return "–" if v is None else escape(str(v))
 
 
-def step_upload() -> None:
-    label("Input files", "Upload the catalogue and a farmer delivery extract, or use the bundled sample data.")
-    c1, c2 = st.columns(2)
-    with c1:
-        products = st.file_uploader("Catalogue (Product Details)", type=["xlsx", "xls"], key="up_products")
-    with c2:
-        farmer = st.file_uploader("Farmer extract", type=["xlsx", "xls"], key="up_farmer")
-    use_sample = st.checkbox("Use bundled sample data", value=products is None and farmer is None)
-    sample = st.radio("Sample farmer file", list(SAMPLES), horizontal=True, disabled=not use_sample,
-                      label_visibility="collapsed")
-
-    if st.button("Analyze", type="primary", key="analyze"):
-        folder = Path(tempfile.mkdtemp(dir=session_dir("uploads")))
-        if use_sample:
-            p_path, f_path = SAMPLE_PRODUCTS, SAMPLES[sample]
-        elif products is None or farmer is None:
-            st.error("Upload both files, or tick 'Use bundled sample data'.")
-            return
-        else:
-            p_path, f_path = save_upload(products, folder), save_upload(farmer, folder)
-        try:
-            with st.spinner("Matching…"):
-                ss.analysis = analyze(p_path, f_path, load_settings(session_dir("config")),
-                                      state_dir=session_dir("state"))
-        except FreshSyncError as exc:
-            st.error(str(exc))
-            return
-        ss.pop("review_df", None)
-        ss.pop("result", None)
-        go(1)
-        st.rerun()
+def css_key(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", key)
 
 
-# ---------------------------------------------------------------------------
-# step 2: review
-# ---------------------------------------------------------------------------
-def matches_frame(a: Analysis) -> pd.DataFrame:
-    rows = []
-    for r in a.results:
-        o = r.chosen or r.nearest
-        delta = "-"
-        if o is not None and o.stock_delta is not None and r.decision != Decision.UNMATCHED:
-            delta = ("+" if r.decision == Decision.AUTO else "suggest +") + f"{o.stock_delta:g}"
-        prices = f"{o.new_price if o.new_price is not None else 'kept'} / {o.new_mrp if o.new_mrp is not None else 'kept'}" \
-            if o is not None and r.decision != Decision.UNMATCHED else "-"
-        rows.append({
-            "Row": r.farmer.rows_label, "Decision": r.decision.value, "Farmer product": r.farmer.name,
-            "SKU": o.item_code if o else "-", "Catalogue product": f"{o.product} [{o.variant}]" if o else "-",
-            "Confidence": float(r.confidence), "Stock": delta, "Price / MRP": prices,
-            "Why": "; ".join(r.flags) if r.decision == Decision.AUTO else r.why,
-        })
-    return pd.DataFrame(rows)
+def chip(text: str, kind: str) -> str:
+    return f'<span class="fs-chip {kind}">{escape(text)}</span>'
 
 
-def option_text(o) -> str:
-    stock = f"+{o.stock_delta:g}" if o.stock_delta is not None else "stock unchanged"
-    kind = " (proportional)" if o.proportional else (" (estimated)" if o.estimated else "")
-    return f"{o.item_code} · {o.product} [{o.variant}] · score {o.score or 0:.0f} · {stock}{kind}, price {o.new_price}"
+def label(text: str) -> None:
+    st.markdown(f'<div class="fs-label">{escape(text)}</div>', unsafe_allow_html=True)
 
 
-def review_frame(a: Analysis) -> pd.DataFrame:
-    rows = []
-    for r in a.results:
-        if r.decision != Decision.REVIEW:
+def html(markup: str) -> None:
+    st.markdown(markup, unsafe_allow_html=True)
+
+
+_SEG = re.compile(r"^(\w+) ([-+]?\d+(?:\.\d+)?)(?:/(\d+(?:\.\d+)?))? \((.*)\)$")
+
+
+def parse_reason(reason: str) -> dict:
+    """Split the engine's reason string into weighted signals, penalties and block/learned notes."""
+    out: dict = {"signals": {}, "penalties": [], "blocked": None, "learned": None}
+    for part in (reason or "").split(" | "):
+        if part.startswith("BLOCKED: "):
+            out["blocked"] = part[len("BLOCKED: "):]
             continue
-        opts = [option_text(o) for o in r.options] + ["-"] * (3 - len(r.options))
-        rows.append({"ID": r.farmer.key, "Farmer product": r.farmer.name, "Why review": r.why,
-                     "Candidate 1": opts[0], "Candidate 2": opts[1], "Candidate 3": opts[2],
-                     "Decision": PENDING, "item_code": ""})
-    return pd.DataFrame(rows)
-
-
-def explanation_frame(r) -> pd.DataFrame:
-    cols = {"rank": "#", "item_code": "item_code", "product": "Product", "variant": "Variant", "score": "Score",
-            "lexical": "Lexical", "head_noun": "Head", "category_pts": "Category", "variant_fit": "Fit",
-            "price": "Price", "penalties": "Penalties", "blocked": "Blocked", "conversion": "Stock conversion"}
-    df = pd.DataFrame(r.explanations)[list(cols)].rename(columns=cols)
-    df["Blocked"] = df["Blocked"].map({True: "blocked", False: ""})
-    return df
-
-
-def step_review() -> None:
-    a: Analysis = ss.analysis
-    label("Matches", f"{a.farmer_path.name} against {a.products_path.name} · "
-                     f"{len(a.catalogue.rows)} SKUs in {len(a.catalogue.parents)} parent products")
-    df = matches_frame(a)
-    st.dataframe(
-        df.style.map(decision_style, subset=["Decision"]), hide_index=True, width="stretch",
-        column_config={
-            "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=100, format="%.0f"),
-            "Why": st.column_config.TextColumn("Why", width="large"),
-            "Catalogue product": st.column_config.TextColumn("Catalogue product", width="medium"),
-        })
-
-    review = review_frame(a)
-    if not review.empty:
-        label("Review queue", "Approve a candidate, enter an item_code, or reject. Approved matches are "
-                              "remembered for the next run.")
-        base = ss.get("review_df")
-        if base is not None and list(base["ID"]) == list(review["ID"]):
-            review = base
-        ss.review_df = st.data_editor(
-            review, hide_index=True, width="stretch", key="review_editor",
-            disabled=["ID", "Farmer product", "Why review", "Candidate 1", "Candidate 2", "Candidate 3"],
-            column_config={
-                "Decision": st.column_config.SelectboxColumn("Decision", options=[PENDING] + REVIEW_CHOICES,
-                                                             required=True, width="medium"),
-                "item_code": st.column_config.TextColumn("item_code", help="Used with 'Enter item_code'"),
-                "Why review": st.column_config.TextColumn("Why review", width="large"),
-            })
-
-    label("Signal breakdown", "Every candidate's score is the sum of weighted signals minus penalties.")
-    for r in a.results:
-        title = f"{r.farmer.key} · {r.farmer.name} — {r.decision.value} {r.confidence:.0f}"
-        with st.expander(title):
-            st.markdown(f"{chip(r.decision.value)} &nbsp; <span class='fs-note'>{escape(r.why)}</span>",
-                        unsafe_allow_html=True)
-            st.markdown(f"<div class='fs-mono'>normalised: {escape(r.profile_desc)}</div>", unsafe_allow_html=True)
-            if r.explanations:
-                st.dataframe(explanation_frame(r), hide_index=True, width="stretch")
-                st.caption(r.explanations[0]["reason"])
-
-    issues = [i for i in a.issues if i.severity.value != "INFO" or i.source == "farmer"]
-    with st.expander(f"Data quality issues ({len(issues)} shown, INFO catalogue items in the report)"):
-        st.dataframe(pd.DataFrame([{"Severity": i.severity.value, "Source": i.source, "Row": i.row, "Field": i.field,
-                                    "Issue": i.message, "Action": i.action} for i in issues]),
-                     hide_index=True, width="stretch")
-
-    b1, b2, _ = st.columns([1, 1.4, 6])
-    b1.button("Back", on_click=go, args=(0,))
-    b2.button("Continue to apply", type="primary", on_click=go, args=(2,))
-
-
-# ---------------------------------------------------------------------------
-# step 3: apply
-# ---------------------------------------------------------------------------
-def reviewer_decisions() -> dict[str, ReviewerChoice]:
-    df = ss.get("review_df")
-    out: dict[str, ReviewerChoice] = {}
-    if df is None:
-        return out
-    for _, row in df.iterrows():
-        choice = ReviewerChoice.parse(row["Decision"] if row["Decision"] != PENDING else None, row.get("item_code"))
-        if choice:
-            out[row["ID"]] = choice
+        if part.startswith("learned from reviewer"):
+            out["learned"] = part[len("learned from reviewer ("):-1]
+            continue
+        m = _SEG.match(part)
+        if not m:
+            continue
+        name, pts, weight, detail = m.group(1), float(m.group(2)), m.group(3), m.group(4)
+        if weight:
+            out["signals"][name] = (pts, float(weight), detail)
+        else:
+            out["penalties"].append((name, pts, detail))
     return out
 
 
-def _num(v: object) -> str:
-    return f"{v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else escape(str(v))
+SEGMENTS = [  # legend order requested: lexical, synonym, head noun, modifier, category, variant fit, price
+    ("lexical", "Lexical", "s1"), ("synonym", "Synonym", "s2"), ("head_noun", "Head noun", "s3"),
+    ("modifier", "Modifier", "pen"), ("category", "Category", "s4"), ("variant_fit", "Variant fit", "s5"),
+    ("price", "Price", "s6"),
+]
 
 
-def diff_view(res) -> None:  # noqa: ANN001 - RunResult
-    """Before/after table of the cells that actually changed, next to the integrity result."""
+def contributions(p: dict) -> dict[str, tuple[float, str]]:
+    sig = p["signals"]
+    lex = sig.get("lexical", (0.0, 45.0, ""))
+    via_synonym = "[canonical" in lex[2]
+    pen = sum(v for _, v, _ in p["penalties"])
+    pen_detail = "; ".join(f"{d} ({v:+.0f})" for _, v, d in p["penalties"]) or "no conflicting modifiers"
+
+    def get(name: str) -> tuple[float, str]:
+        pts, _w, detail = sig.get(name, (0.0, 0.0, "-"))
+        return pts, detail
+
+    return {
+        "lexical": (0.0 if via_synonym else lex[0], lex[2] or "-"),
+        "synonym": (lex[0] if via_synonym else 0.0,
+                    lex[2] + " — matched through the synonym / typo lexicon" if via_synonym else "not needed"),
+        "head_noun": get("head_noun"),
+        "modifier": (pen, pen_detail),
+        "category": get("category"),
+        "variant_fit": get("variant_fit"),
+        "price": get("price"),
+    }
+
+
+def signal_bar(p: dict) -> str:
+    c = contributions(p)
+    segs = ""
+    for key, name, cls in SEGMENTS:
+        val, detail = c[key]
+        if key == "modifier" or val <= 0:
+            continue
+        segs += (f'<span class="fs-seg {cls}" style="width:{val:.1f}%" '
+                 f'title="{escape(name)} +{val:.1f} — {escape(detail)}"></span>')
+    pen, pen_detail = c["modifier"]
+    if pen < 0:
+        w = min(-pen, 100.0)
+        segs += (f'<span class="fs-seg pen" style="width:{w:.1f}%;margin-left:-{w:.1f}%" '
+                 f'title="Modifier penalty {pen:.1f} — {escape(pen_detail)}"></span>')
+    legend = ""
+    for key, name, cls in SEGMENTS:
+        val, detail = c[key]
+        shown = f"{val:+.1f}" if key == "modifier" and val else f"{val:.1f}"
+        legend += (f'<span class="fs-leg{" zero" if not val else ""}" title="{escape(detail)}">'
+                   f'<i class="{cls}"></i>{name} <b>{shown}</b></span>')
+    return f'<div class="fs-bar" aria-label="signal contributions">{segs}</div><div class="fs-legend">{legend}</div>'
+
+
+def plain_reason(p: dict) -> str:
+    """One readable sentence built from the signal details."""
+    parts: list[str] = []
+    sig = p["signals"]
+    if "lexical" in sig:
+        pts, w, d = sig["lexical"]
+        m = re.match(r"'(.*)' ~ '(.*)': token_set \d+, WRatio \d+ \[(.*)\]", d)
+        if m:
+            a, b, kind = m.group(1), m.group(2), m.group(3)
+            pct = round(pts / w * 100) if w else 0
+            if "canonical" in kind:
+                parts.append(f"name read through the synonym/typo lexicon as “{a}” and matched “{b}” ({pct}%)")
+            elif "alias" in kind:
+                parts.append(f"name matched a bracketed alias “{b}” ({pct}%)")
+            else:
+                parts.append(f"name “{a}” vs “{b}” is {pct}% similar")
+    if "head_noun" in sig:
+        d = sig["head_noun"][2]
+        if " = " in d:
+            parts.append(f"same product noun ({d.split(' = ')[0]})")
+        elif "≠" in d:
+            parts.append(f"different product noun ({d.replace('≠', 'vs')})")
+        elif "neutral" not in d:
+            parts.append(f"product noun not confirmed ({d})")
+    if p["blocked"]:
+        parts.append(f"category blocked: {p['blocked']}")
+    elif "category" in sig:
+        parts.append("category " + re.sub(r" \([\d.]+\)$", "", sig["category"][2]))
+    if "variant_fit" in sig:
+        kind, _, d = sig["variant_fit"][2].partition(": ")
+        prefix = {"exact": "pack fits", "estimated": "pack estimated", "convertible": "no variant of this pack size",
+                  "count_mismatch": "count units differ", "incompatible": "units incompatible"}.get(kind, kind)
+        parts.append(f"{prefix}: {d.replace('estimated conversion: ', '')}")
+    if "price" in sig:
+        parts.append(f"price {sig['price'][2]}")
+    for _, v, d in p["penalties"]:
+        parts.append(f"penalty {v:+.0f}: {d}")
+    text = "; ".join(parts)
+    return escape(text[:1].upper() + text[1:]) if text else ""
+
+
+# ---------------------------------------------------------------------------
+# header, KPI strip
+# ---------------------------------------------------------------------------
+def header(res: RunResult) -> None:
+    a = res.analysis
+    try:
+        when = datetime.fromisoformat(res.finished_at).strftime("%d %b %Y, %H:%M UTC")
+    except ValueError:
+        when = res.finished_at
+    html(f"""
+<div class="fs-header">
+  <div class="fs-brandblock">
+    <div class="fs-wordmark">Fresh<span>Sync</span></div>
+    <div class="fs-tagline">{escape(TAGLINE)}</div>
+  </div>
+  <div class="fs-runmeta">
+    <div><span>Catalogue</span>{escape(a.products_path.name)}</div>
+    <div><span>Delivery</span>{escape(a.farmer_path.name)}</div>
+    <div><span>Run</span>{escape(when)}</div>
+    <div><span>Engine</span>v{escape(a.settings.engine_version)}</div>
+  </div>
+</div>""")
+
+
+def kpis(res: RunResult) -> None:
+    a = res.analysis
+    c = a.counts()
+    total = max(len(a.results), 1)
+    approved = sum(1 for r in a.results if r.status == "approved by reviewer")
+    stock = [ch for ch in res.applied if ch.field == "stock"]
+    added = sum((ch.delta or 0) for ch in stock)
+    i = res.integrity
+    source_rows = sum(len(f.rows) for f in a.farmer_rows)
+    tiles = [
+        ("Farmer rows", f"{len(a.results)}",
+         f"{source_rows} source rows" if source_rows != len(a.results) else "products delivered", ""),
+        ("Auto-applied", f"{c['AUTO']}", f"+{approved} approved by reviewer" if approved else "no human needed", "auto"),
+        ("Needs review", f"{c['REVIEW']}", f"{approved} resolved" if approved else "in the review queue", "review"),
+        ("Unmatched", f"{c['UNMATCHED']}", "nearest candidate explained", "unmatched"),
+        ("Stock units added", f"+{added:g}", f"across {len(stock)} SKUs", ""),
+        ("Integrity", i.label, f"{i.cells_compared:,} cells checked · {i.cells_changed} changed", "pass" if i.ok else "fail"),
+    ]
+    cells = "".join(f'<div class="fs-kpi {cls}"><div class="l">{escape(k)}</div><div class="v">{escape(v)}</div>'
+                    f'<div class="s">{escape(s)}</div></div>' for k, v, s, cls in tiles)
+    seg = "".join(f'<span class="{d.value.lower()}" style="width:{c[d.value] / total * 100:.2f}%" '
+                  f'title="{d.value} {c[d.value]}"></span>' for d in Decision if c[d.value])
+    legend = "".join(f'<span class="fs-proplabel {d.value.lower()}"><i></i>{d.value.title()} {c[d.value]}</span>'
+                     for d in Decision)
+    html(f'<div class="fs-kpis">{cells}</div><div class="fs-prop">{seg}</div><div class="fs-proplegend">{legend}</div>')
+
+
+# ---------------------------------------------------------------------------
+# Matches tab
+# ---------------------------------------------------------------------------
+def stock_note(r: RowResult, res: RunResult) -> str | None:
+    o = r.chosen
+    if r.decision == Decision.UNMATCHED or o is None:
+        return None
+    change = next((c for c in res.changes if c.farmer_key == r.farmer.key and c.field == "stock"), None)
+    desc = escape(o.description.replace("estimated conversion: ", ""))
+    tag = chip("estimated conversion", "est") + " " if o.estimated else ""
+    if change is not None and change.status == "applied":
+        return (f"{tag}{desc} → <b>+{change.delta:g} stock</b> "
+                f"<span class='fs-muted'>({q(change.old)} → {q(change.new)})</span>")
+    if change is not None:
+        return f"{tag}{desc} — stock not changed: {escape(change.note)}"
+    if o.stock_delta is None:
+        return f"{desc} — stock unchanged"
+    if r.decision == Decision.REVIEW:
+        kind = "suggested proportional conversion" if o.proportional else "proposed"
+        return f"{tag}{kind}: {desc} → +{o.stock_delta:g} stock, applied only after approval"
+    return f"{tag}{desc} → +{o.stock_delta:g} stock"
+
+
+def farmer_side(r: RowResult) -> str:
+    f = r.farmer
+    meta = " · ".join([escape(f.category or "no category"), escape(f.unit_raw or "?"),
+                       f"pack {q(f.pack_size)}", f"delivered {q(f.delivered)}"])
+    rows = f"rows {f.rows_label}" if len(f.rows) > 1 else f"row {f.rows_label}"
+    return (f'<div class="fs-side"><div class="fs-k">Farmer delivery · {rows}</div>'
+            f'<div class="fs-name">{escape(f.name)}</div><div class="fs-meta">{meta}</div></div>')
+
+
+def sku_side(r: RowResult) -> str:
+    o = r.chosen or r.nearest
+    title = {"AUTO": "Catalogue SKU", "REVIEW": "Suggested SKU",
+             "UNMATCHED": "Nearest candidate · rejected"}[r.decision.value]
+    if o is None:
+        return f'<div class="fs-side"><div class="fs-k">{title}</div><div class="fs-name fs-muted">none</div></div>'
+    rejected = " rejected" if r.decision == Decision.UNMATCHED else ""
+    return (f'<div class="fs-side{rejected}"><div class="fs-k">{title}</div>'
+            f'<div class="fs-name">{escape(o.product)}</div>'
+            f'<div class="fs-meta">{escape(o.variant)} · <span class="fs-mono">{escape(o.item_code)}</span></div></div>')
+
+
+def match_card(r: RowResult, res: RunResult) -> None:
+    target = r.chosen or r.nearest
+    p = parse_reason(target.reason if target else "")
+    dec = r.decision.value
+    score = r.confidence
+    score_label = f"{score:.0f}" + (" blocked" if p["blocked"] else "")
+    learned = chip("learned from reviewer", "est") if p["learned"] else ""
+    head = (f'<div class="fs-cardhead">{chip(dec, dec.lower())}{learned}'
+            f'<span class="fs-score"><span class="fs-scorebar"><i style="width:{min(score, 100):.0f}%"></i></span>'
+            f'<b>{escape(score_label)}</b><span class="fs-muted">/100</span></span></div>')
+    body = f'<div class="fs-match">{farmer_side(r)}<div class="fs-arrow">→</div>{sku_side(r)}</div>'
+    bar = signal_bar(p) if target else ""
+    reason = f'<div class="fs-reason">{plain_reason(p)}</div>' if target else ""
+    note = stock_note(r, res)
+    note_html = f'<div class="fs-note-line"><span class="fs-k">Unit-aware stock</span>{note}</div>' if note else ""
+    callout = ""
+    if r.decision == Decision.UNMATCHED:
+        if p["blocked"] and r.nearest is not None:
+            blocked = p["blocked"]
+            blocked = ("category " + blocked) if blocked.startswith("'") else blocked
+            callout = (f'<div class="fs-callout decoy"><b>Decoy blocked</b> {escape(r.farmer.name)} → '
+                       f'{escape(r.nearest.product)}: {escape(blocked)}.</div>')
+        else:
+            text = r.rejection or r.why
+            callout = (f'<div class="fs-callout plain"><b>No catalogue match</b> '
+                       f'{escape(text[:1].upper() + text[1:])}.</div>')
+    elif r.decision == Decision.REVIEW:
+        callout = f'<div class="fs-callout review"><b>Why review</b> {escape(r.why)}</div>'
+    else:
+        other = [fl for fl in r.flags if "estimated conversion" not in fl]
+        if other:
+            callout = f'<div class="fs-callout plain"><b>Flags</b> {escape("; ".join(other))}</div>'
+
+    with st.container(key=f"card_{css_key(r.farmer.key)}"):
+        html(head + body + bar + reason + note_html + callout)
+        if r.decision == Decision.REVIEW:
+            review_controls(r)
+
+
+def review_controls(r: RowResult) -> None:
+    cands = ""
+    for o in r.options:
+        if o.stock_delta is not None:
+            stock = f"stock +{o.stock_delta:g}" + (" (proportional)" if o.proportional else "")
+        else:
+            stock = "stock unchanged"
+        cands += (f'<div class="fs-cand"><span class="fs-candidx">{o.index}</span>'
+                  f'<span class="fs-mono">{escape(o.item_code)}</span>'
+                  f'<span class="fs-candname">{escape(o.product)} <span class="fs-muted">[{escape(o.variant)}]</span></span>'
+                  f'<span class="fs-candprop">{stock} · price {q(o.new_price)} · MRP {q(o.new_mrp)}</span>'
+                  f'<span class="fs-candscore">{(o.score or 0):.0f}</span></div>')
+    html(f'<div class="fs-k" style="margin-top:12px">Top candidates</div><div class="fs-cands">{cands}</div>')
+    labels = [f"Candidate {o.index}: {o.item_code} · {o.product} [{o.variant}]" for o in r.options] + [REJECT]
+    indexes = [o.index for o in r.options] + [0]
+    status = r.status or ""
+    if status == "approved by reviewer" and r.reviewer:
+        html(f'<div class="fs-done">{chip("APPROVED", "auto")} {escape(r.reviewer.label)} applied to the catalogue; '
+             f'the alias is saved for the next run in this session.</div>')
+    elif status == "rejected by reviewer":
+        html(f'<div class="fs-done">{chip("REJECTED", "unmatched")} Nothing applied for this row.</div>')
+    elif status.startswith("reviewer choice not applied"):
+        html(f'<div class="fs-callout review">{escape(status)}</div>')
+    c1, c2 = st.columns([4, 1], vertical_alignment="bottom")
+    c1.selectbox("Reviewer decision", labels, key=f"pick_{css_key(r.farmer.key)}")
+    c2.button("Approve", key=f"approve_{css_key(r.farmer.key)}", type="primary", width="stretch",
+              on_click=approve, args=(r.farmer.key, labels, indexes))
+
+
+def matches_tab(res: RunResult) -> None:
+    legend = "".join(f'<span class="fs-leg"><i class="{cls}"></i>{name}</span>' for _, name, cls in SEGMENTS)
+    html(f'<div class="fs-tabnote">Each card shows how its score was built. Bar segments are the weighted signals '
+         f'(hover for detail); the amber overlay is a modifier penalty taken back from the score.'
+         f'<div class="fs-legend">{legend}</div></div>')
+    for r in res.analysis.results:
+        match_card(r, res)
+
+
+# ---------------------------------------------------------------------------
+# Changes, Data quality, Downloads tabs
+# ---------------------------------------------------------------------------
+def integrity_panel(res: RunResult) -> str:
+    i = res.integrity
+    kind = "pass" if i.ok else "fail"
+    note = f'<div class="fs-meta" style="margin-top:8px">{escape(i.note)}</div>' if i.note else ""
+    return (f'<div class="fs-panel"><div class="fs-k">Integrity check</div><div class="fs-big">{chip(i.label, kind)}</div>'
+            f'<div class="fs-k">Cells compared</div><div class="fs-big">{i.cells_compared:,}</div>'
+            f'<div class="fs-k">Cells changed</div><div class="fs-big">{i.cells_changed}</div>'
+            f'<div class="fs-k">Allowed cells</div><div class="fs-big">{i.allowed_cells}</div>'
+            f'<div class="fs-meta">Every cell of the written workbook was compared with the input: values, styles, '
+            f'widths and sheet layout. Only price, mrp_price and stock of matched rows may differ.</div>{note}</div>')
+
+
+def changes_tab(res: RunResult) -> None:
     changed = [c for c in res.applied if c.old != c.new]
-    label("Before / after", "Only cells whose value changed. Every other cell of the workbook is byte-identical.")
     left, right = st.columns([3, 1])
     with left:
+        label("Before / after · changed cells only")
         if not changed:
-            st.markdown('<div class="fs-note">No cell values changed.</div>', unsafe_allow_html=True)
+            html('<div class="fs-meta">No cell values changed.</div>')
         else:
             names = {"mrp": "mrp_price"}
             rows = "".join(
                 f"<tr><td class='fs-mono'>{escape(c.item_code)}</td><td>{escape(c.product)}</td>"
                 f"<td>{escape(c.variant)}</td><td>{names.get(c.field, c.field)}</td>"
-                f"<td><span class='fs-old'>{_num(c.old)}</span> → <span class='fs-new'>{_num(c.new)}</span></td>"
-                f"<td class='fs-num'>{'' if c.delta is None else f'{c.delta:+g}'}</td></tr>"
-                for c in changed)
-            st.markdown("<table class='fs-diff'><thead><tr><th>item_code</th><th>Product</th><th>Variant</th>"
-                        f"<th>Field</th><th>Old → new</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table>",
-                        unsafe_allow_html=True)
+                f"<td class='fs-num'><span class='fs-old'>{q(c.old)}</span> → <span class='fs-new'>{q(c.new)}</span></td>"
+                f"<td class='fs-num'>{'' if c.delta is None else f'{c.delta:+g}'}</td></tr>" for c in changed)
+            html("<table class='fs-table'><thead><tr><th>item_code</th><th>Product</th><th>Variant</th><th>Field</th>"
+                 f"<th class='fs-num'>Old → new</th><th class='fs-num'>Delta</th></tr></thead><tbody>{rows}</tbody></table>")
+        stock = [c for c in res.applied if c.field == "stock"]
+        if stock:
+            label("Stock per SKU")
+            top = max(abs(c.delta or 0) for c in stock) or 1
+            bars = "".join(
+                f"<div class='fs-stockrow'><span class='fs-mono'>{escape(c.item_code)}</span>"
+                f"<span class='fs-stockname'>{escape(c.product)} <span class='fs-muted'>[{escape(c.variant)}]</span></span>"
+                f"<span class='fs-num'><span class='fs-old'>{q(c.old)}</span> → <span class='fs-new'>{q(c.new)}</span></span>"
+                f"<span class='fs-deltabar'><i style='width:{abs(c.delta or 0) / top * 100:.0f}%'></i></span>"
+                f"<span class='fs-num fs-delta'>{(c.delta or 0):+g}</span></div>" for c in stock)
+            html(f"<div class='fs-stock'>{bars}</div>")
+        if res.skipped:
+            html("<div class='fs-meta' style='margin-top:10px'>Skipped: " + escape("; ".join(
+                f"{c.item_code} {c.field}: {c.note}" for c in res.skipped)) + "</div>")
     with right:
-        i = res.integrity
-        badge = "pass" if i.ok else "fail"
-        st.markdown(
-            f'<div class="fs-panel"><div class="k">Integrity check</div>'
-            f'<div class="vv"><span class="fs-chip {badge}">{i.label}</span></div>'
-            f'<div class="k" style="margin-top:10px">Cells compared</div><div class="vv">{i.cells_compared:,}</div>'
-            f'<div class="k" style="margin-top:10px">Cells changed</div><div class="vv">{i.cells_changed}</div></div>',
-            unsafe_allow_html=True)
+        label("Verification")
+        html(integrity_panel(res))
 
 
-def step_apply() -> None:
-    a: Analysis = ss.analysis
-    decisions = reviewer_decisions()
-    auto = sum(1 for r in a.results if r.decision == Decision.AUTO)
-    label("Apply", f"{auto} automatic update(s) and {len(decisions)} reviewer decision(s) will be applied to a copy "
-                   "of the catalogue. Only price, mrp_price and stock of matched rows change.")
-    c1, c2 = st.columns(2)
-    dry = c1.checkbox("Dry run (verify only, write nothing)")
-    force = c2.checkbox("Force: re-apply stock already recorded in the ledger")
-    b1, b2, _ = st.columns([1, 1.4, 6])
-    b1.button("Back", on_click=go, args=(1,))
-    if b2.button("Apply updates", type="primary"):
-        out = Path(tempfile.mkdtemp(dir=session_dir("out")))
-        try:
-            with st.spinner("Writing and verifying…"):
-                ss.result = execute(a, out, dry_run=dry, force=force, decisions=decisions, source="ui",
-                                    state_dir=session_dir("state"))
-            ss.result_error = None
-        except IntegrityError as exc:
-            ss.result, ss.result_error = None, str(exc)
-        except FreshSyncError as exc:
-            st.error(str(exc))
-            return
+def quality_tab(res: RunResult) -> None:
+    a = res.analysis
+    issues = collapse_issues(a.issues, a.settings.quality.collapse_over)
+    rank = {Severity.ERROR: 0, Severity.WARNING: 1, Severity.INFO: 2}
+    issues.sort(key=lambda i: (rank[i.severity], {"farmer": 0, "engine": 1}.get(i.source, 2), i.row or 0))
+    counts = {s: sum(1 for i in a.issues if i.severity == s) for s in Severity}
+    html("<div class='fs-tabnote'>" + " ".join(
+        f"{chip(s.value.lower(), 'sev-' + s.value.lower())} {counts[s]} &nbsp;" for s in Severity) +
+        " Large groups of identical catalogue findings are collapsed into one line.</div>")
+    rows = "".join(
+        f"<tr><td>{chip(i.severity.value.lower(), 'sev-' + i.severity.value.lower())}</td><td>{escape(i.source)}</td>"
+        f"<td class='fs-num'>{'' if i.row is None else i.row}</td><td>{escape(str(i.field))}</td>"
+        f"<td>{escape(i.message)}</td><td class='fs-muted'>{escape(i.action)}</td></tr>" for i in issues)
+    html("<table class='fs-table'><thead><tr><th>Severity</th><th>Source</th><th class='fs-num'>Row</th><th>Field</th>"
+         f"<th>Issue</th><th>Action taken</th></tr></thead><tbody>{rows}</tbody></table>")
 
-    if ss.get("result_error"):
-        st.markdown(f'<span class="fs-chip fail">INTEGRITY FAIL</span> &nbsp; {escape(ss.result_error)}',
-                    unsafe_allow_html=True)
-    res = ss.get("result")
-    if res is None:
-        return
-    label("Result")
-    badge = "pass" if res.integrity.ok else "fail"
-    st.markdown(f'<span class="fs-chip {badge}">INTEGRITY {res.integrity.label}</span> &nbsp; '
-                f'<span class="fs-note">{escape(res.integrity.summary())}</span>', unsafe_allow_html=True)
-    k1, k2, k3, k4 = st.columns(4)
-    for col, (k, v) in zip((k1, k2, k3, k4), [("Cells updated", len(res.applied)), ("Skipped", len(res.skipped)),
-                                              ("Stock units added", f"{sum((c.delta or 0) for c in res.applied if c.field == 'stock'):g}"),
-                                              ("Aliases learned", len(res.learned_saved))]):
-        col.markdown(f'<div class="fs-panel"><div class="k">{k}</div><div class="vv">{v}</div></div>',
-                     unsafe_allow_html=True)
-    if res.changes:
-        st.dataframe(pd.DataFrame([{"Status": c.status, "Source": c.source, "item_code": c.item_code,
-                                    "Product": f"{c.product} [{c.variant}]", "Field": c.field, "Old": c.old,
-                                    "New": c.new, "Delta": c.delta, "Note": c.note} for c in res.changes]),
-                     hide_index=True, width="stretch")
-    st.caption(res.ledger_note)
 
-    diff_view(res)
-
-    label("Download")
-    d1, d2, _ = st.columns([1.4, 1.2, 5])
-    if res.output_catalogue and res.output_catalogue.exists():
-        d1.download_button("Updated catalogue (.xlsx)", res.output_catalogue.read_bytes(),
-                           file_name=res.output_catalogue.name, type="primary")
-    if res.report_path and res.report_path.exists():
-        d2.download_button("Update report (.xlsx)", res.report_path.read_bytes(), file_name=res.report_path.name)
+def downloads_tab(res: RunResult) -> None:
+    xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    items = [
+        (res.output_catalogue, "Updated catalogue", "A copy of the input workbook. Only price, mrp_price and stock of "
+         "matched rows changed; layout, styles and every other cell are identical.", xlsx),
+        (res.report_path, "Update report", "Summary, applied updates, review queue with reviewer dropdown, unmatched "
+         "products, data-quality issues and full match explanations.", xlsx),
+        (res.manifest_path, "Run manifest", "JSON with file hashes, applied cells and review options, used by "
+         "apply-review and for auditing.", "application/json"),
+    ]
+    for path, title, desc, mime in items:
+        with st.container(key=f"dl_{css_key(title)}"):
+            c1, c2 = st.columns([5, 1.3], vertical_alignment="center")
+            if path is None or not Path(path).exists():
+                c1.markdown(f"<div class='fs-name'>{escape(title)}</div>"
+                            f"<div class='fs-meta'>Not available for this run.</div>", unsafe_allow_html=True)
+                continue
+            size = Path(path).stat().st_size
+            c1.markdown(f"<div class='fs-name'>{escape(title)} <span class='fs-mono fs-muted'>{escape(Path(path).name)}"
+                        f"</span></div><div class='fs-meta'>{escape(desc)} · {size / 1024:,.1f} KB</div>",
+                        unsafe_allow_html=True)
+            c2.download_button("Download", Path(path).read_bytes(), file_name=Path(path).name, mime=mime,
+                               key=f"dlb_{css_key(title)}", width="stretch")
 
 
 # ---------------------------------------------------------------------------
-header(ss.get("analysis"))
-stepper(ss.step)
-if ss.step == 0 or "analysis" not in ss:
-    step_upload()
-elif ss.step == 1:
-    step_review()
-else:
-    step_apply()
-st.markdown('<div class="fs-footer">Built by Pragadeeswaran</div>', unsafe_allow_html=True)
+# sidebar: run on your own files
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    html('<div class="fs-sidetitle">Run on your own files</div>'
+         '<div class="fs-sidenote">Upload a catalogue and a farmer extract, or pick a bundled sample. '
+         'Everything runs in a private temporary workspace.</div>')
+    up_products = st.file_uploader("Catalogue (Product Details)", type=["xlsx", "xls"], key="up_products")
+    up_farmer = st.file_uploader("Farmer extract", type=["xlsx", "xls"], key="up_farmer")
+    sample = st.radio("Sample (used when no files are uploaded)", list(SAMPLES),
+                      format_func=lambda k: SAMPLES[k][0], key="sample_pick")
+    if st.button("Run", type="primary", width="stretch", key="run_btn"):
+        try:
+            if up_products is not None and up_farmer is not None:
+                with st.spinner("Matching…"):
+                    load_uploads(up_products, up_farmer)
+            elif up_products is not None or up_farmer is not None:
+                st.error("Upload both files, or clear them to run a sample.")
+            else:
+                with st.spinner("Matching…"):
+                    load_sample(sample)
+        except (IntegrityError, FreshSyncError) as exc:
+            st.error(str(exc))
+    a_now = ss.run.analysis
+    html(f'<div class="fs-sidenote" style="margin-top:14px">Showing <b>{escape(a_now.farmer_path.name)}</b> against '
+         f'<b>{escape(a_now.products_path.name)}</b>.</div>')
+
+
+# ---------------------------------------------------------------------------
+# page
+# ---------------------------------------------------------------------------
+res: RunResult = ss.run
+header(res)
+if ss.get("run_error"):
+    html(f'<div class="fs-callout decoy"><b>Not applied</b> {escape(ss.run_error)}</div>')
+kpis(res)
+t1, t2, t3, t4 = st.tabs(["Matches", "Changes", "Data quality", "Downloads"])
+with t1:
+    matches_tab(res)
+with t2:
+    changes_tab(res)
+with t3:
+    quality_tab(res)
+with t4:
+    downloads_tab(res)
+html('<div class="fs-footer">Built by Pragadeeswaran</div>')

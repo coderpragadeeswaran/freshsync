@@ -12,7 +12,7 @@ python -m freshsync run --products "data/input/Product Details XL.xls" \
 
 ## Live demo
 
-Live demo: <URL>
+Live demo: https://freshsync-praga.streamlit.app
 
 The demo runs on Streamlit Community Cloud with `streamlit run app/streamlit_app.py` from the repo root (no editable install needed: the app adds `src/` to the import path). Each visitor session gets its own temporary config copy, ledger and output folder, so demo runs never write to the repository and can be repeated freely.
 
