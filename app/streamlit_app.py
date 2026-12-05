@@ -383,10 +383,6 @@ def match_card(r: RowResult, res: RunResult) -> None:
             blocked = ("category " + blocked) if blocked.startswith("'") else blocked
             callout = (f'<div class="fs-callout decoy"><b>Decoy blocked</b> {escape(r.farmer.name)} → '
                        f'{escape(r.nearest.product)}: {escape(blocked)}.</div>')
-        else:
-            text = r.rejection or r.why
-            callout = (f'<div class="fs-callout plain"><b>No catalogue match</b> '
-                       f'{escape(text[:1].upper() + text[1:])}.</div>')
     elif r.decision == Decision.REVIEW:
         callout = f'<div class="fs-callout review"><b>Why review</b> {escape(r.why)}</div>'
     else:
@@ -434,8 +430,15 @@ def matches_tab(res: RunResult) -> None:
     html(f'<div class="fs-tabnote">Each card shows how its score was built. Bar segments are the weighted signals '
          f'(hover for detail); the amber overlay is a modifier penalty taken back from the score.'
          f'<div class="fs-legend">{legend}</div></div>')
-    for r in res.analysis.results:
+    for r in sorted(res.analysis.results, key=card_order):
         match_card(r, res)
+
+
+def card_order(r: RowResult) -> tuple[int, int]:
+    """AUTO, then REVIEW, then UNMATCHED (decoy-blocked first); farmer row order within a group."""
+    group = {Decision.AUTO: 0, Decision.REVIEW: 1, Decision.UNMATCHED: 2}[r.decision]
+    decoy = r.decision == Decision.UNMATCHED and r.nearest is not None and bool(parse_reason(r.nearest.reason)["blocked"])
+    return (group * 2 + (0 if decoy or r.decision != Decision.UNMATCHED else 1), min(r.farmer.rows))
 
 
 # ---------------------------------------------------------------------------

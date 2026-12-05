@@ -24,7 +24,7 @@ html, body, [class*="css"], .stApp, .stMarkdown, button, input, textarea, select
   font-variant-numeric: tabular-nums;
 }
 .stApp { color: var(--fs-ink); }
-.block-container { padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1200px; }
+.block-container { padding-top: 3.75rem; padding-bottom: 2.5rem; max-width: 1200px; }
 #MainMenu, footer, [data-testid="stDecoration"] { display: none !important; }
 header[data-testid="stHeader"] { background: transparent; }
 p, li, label { font-size: 14px; }
@@ -54,10 +54,11 @@ p, li, label { font-size: 14px; }
 
 /* KPI strip ------------------------------------------------------------- */
 .fs-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
-.fs-kpi { background: #FFFFFF; border: 1px solid var(--fs-line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.fs-kpi { background: #FFFFFF; border: 1px solid var(--fs-line); border-radius: 8px; padding: 10px 12px; min-width: 0;
+  display: flex; flex-direction: column; }
 .fs-kpi .l { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--fs-muted); font-weight: 600; }
 .fs-kpi .v { font-size: 24px; font-weight: 600; line-height: 1.25; margin-top: 2px; }
-.fs-kpi .s { font-size: 11px; color: var(--fs-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fs-kpi .s { font-size: 11px; line-height: 1.35; min-height: 2.7em; color: var(--fs-muted); white-space: normal; }
 .fs-kpi.auto .v, .fs-kpi.pass .v { color: var(--fs-accent); }
 .fs-kpi.review .v { color: var(--fs-amber); }
 .fs-kpi.unmatched .v { color: var(--fs-grey); }
