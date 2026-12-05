@@ -1,0 +1,164 @@
+# FreshSync engine settings.
+# Every business knob lives here. No product names are hard-coded in the code base.
+
+engine:
+  name: FreshSync
+  version: "1.0.0"
+
+io:
+  output_catalogue_name: "Product Details XL - Updated.xlsx"
+  report_name: "Update Report.xlsx"
+  manifest_suffix: ".manifest.json"   # written next to the report, used by apply-review
+  log_name: "run.log"
+  ledger_name: "ledger.json"
+
+# ---------------------------------------------------------------------------
+# Column mapping. Headers are matched case-insensitively after collapsing
+# whitespace, against every alias listed. Rename a header in the source file?
+# Add the new name as an alias here - no code change needed.
+# ---------------------------------------------------------------------------
+columns:
+  products:
+    sheet: Products
+    header_row: 1
+    fields:
+      product_id:   {aliases: [product_id, product id], required: true}
+      parent_name:  {aliases: [parent_product_name, parent product name, product name], required: true}
+      child_name:   {aliases: [child_product_name, child product name, variant name], required: true}
+      item_code:    {aliases: [item_code, item code, sku], required: true}
+      price:        {aliases: [price, sale price, selling price], required: true}
+      mrp:          {aliases: [mrp_price, mrp, mrp price], required: true}
+      stock:        {aliases: [stock, stock qty, inventory], required: true}
+      quantity:     {aliases: [quantity, size, variant quantity], required: true}
+      unit:         {aliases: [unit, uom], required: true}
+      type:         {aliases: [type, product type], required: false}
+      category:     {aliases: [category], required: true}
+      subcategory:  {aliases: [sub-category, subcategory, sub category], required: false}
+      brand:        {aliases: [brand], required: false}
+      status:       {aliases: [status], required: false}
+  farmer:
+    sheet: Product Orders
+    header_row: 1
+    fields:
+      name:        {aliases: [product name, product, item, item name], required: true}
+      category:    {aliases: [product category, category], required: false}
+      ordered:     {aliases: [ordered quantity, ordered qty, ordered qnty, ordered], required: false}
+      delivered:   {aliases: [delivered qnty, delivered quantity, delivered qty, delivered], required: true}
+      unit:        {aliases: [unit, uom], required: true}
+      cost_price:  {aliases: [cost price, cost], required: false}
+      pack_size:   {aliases: [pack size, pack], required: true}
+      pack_count:  {aliases: [count of pack, pack count, no of packs, number of packs], required: false}
+      sale_price:  {aliases: [sale price, selling price, price], required: true}
+      mrp:         {aliases: [mrp, mrp price], required: true}
+
+# ---------------------------------------------------------------------------
+# Matching engine
+# ---------------------------------------------------------------------------
+matching:
+  # Signal weights (points out of 100). Each signal is a value in [0, 1].
+  weights:
+    lexical: 45        # rapidfuzz similarity of normalised names and alias forms
+    head_noun: 20      # the product noun agrees (capsicum = capsicum)
+    category: 15       # farmer category is compatible with catalogue category
+    variant_fit: 10    # pack size / unit fits a sellable variant
+    price: 10          # new sale price is plausible against the variant's current price
+
+  lexical:
+    token_set_weight: 0.5   # blend of rapidfuzz token_set_ratio ...
+    wratio_weight: 0.5      # ... and WRatio
+    alias_form_factor: 0.95 # parenthetical aliases are slightly weaker evidence than the main name
+
+  penalties:
+    head_mismatch: 40         # both nouns are known produce nouns and they differ (lettuce vs chilli)
+    modifier_conflict: 30     # same modifier group, different value (yellow vs red, raw vs ripe)
+    modifier_missing: 6       # a distinguishing modifier on one side only (baby spinach vs spinach)
+    modifier_missing_cap: 20  # cap on the total "missing modifier" penalty
+
+  # Value of the variant_fit signal for each kind of unit fit.
+  variant_fit:
+    exact: 1.0          # same count unit, or pack weight == variant weight
+    estimated: 0.8      # weight delivered against a piece with a weight range in its name
+    convertible: 0.3    # same dimension but no variant of this size (needs a reviewer)
+    count_mismatch: 0.1 # Bundle vs Piece etc.
+    incompatible: 0.0   # weight vs volume, count vs weight without a range
+
+  price:
+    full_credit_ratio: 1.25   # |ln(new/old)| <= ln(1.25) scores 1.0
+    zero_credit_ratio: 3.0    # |ln(new/old)| >= ln(3.0) scores 0.0 (linear in between)
+    missing_score: 0.5        # neutral when a price is missing
+
+  # Decision bands
+  thresholds:
+    auto: 80          # score needed for an automatic update ...
+    min_margin: 8     # ... and minimum lead over the 2nd-best parent product
+    review: 55        # below this the farmer item is UNMATCHED
+
+  allow_estimated_auto: true   # range-midpoint conversions may be AUTO (always flagged)
+  top_k_candidates: 5          # candidates kept per farmer row for explanations / assignment
+  size_tolerance: 0.01         # relative tolerance when comparing pack size and variant size
+  range_tolerance: 0.05        # pack weight may sit 5% outside a "950 - 1050 gm" range
+  fuzzy_correction_cutoff: 85  # token typo correction against the lexicon vocabulary
+  fuzzy_correction_min_len: 5
+
+# ---------------------------------------------------------------------------
+# Category compatibility. Farmer categories are grouped; each group maps to
+# catalogue categories with a compatibility score, or blocks them outright.
+# All names are compared case-insensitively after whitespace normalisation.
+# ---------------------------------------------------------------------------
+categories:
+  farmer_groups:
+    fresh_produce: [vegetables, vegetable, leafy vegetables, leafy greens, greens, salads, salad, fruits, fruit, herbs, exotic vegetables, exotic fruits]
+  compatibility:
+    fresh_produce:
+      scores:
+        "veggies & fruits": 1.0
+        "mangoes": 0.8
+        "tvarit (त्वरित)-express 44 mins delivery": 0.5
+        "not used": 0.4           # retired listings: allowed, but penalised
+        "festival special": 0.3
+        "chhath puja": 0.3
+      blocked_categories:         # processed goods can never be fresh produce
+        - ready to eat
+        - ready to cook
+        - groceries
+        - dairy products
+        - a2 milk
+        - personal care
+        - puja (prayer) samagri
+        - for eco-system
+        - fresh baskets
+      blocked_subcategory_keywords: [drink, dairy, grocer, ready to cook, ready to eat, sweets, personal care, flour, pickle]
+  default_score: 0.3                 # catalogue category not listed for the group
+  unknown_farmer_category_score: 0.5 # farmer category not in any group (no blocking applied)
+
+# ---------------------------------------------------------------------------
+# Units. Every alias maps to a canonical unit; canonical units carry a
+# dimension and a factor to the dimension's base unit (g, ml, or the count itself).
+# ---------------------------------------------------------------------------
+units:
+  aliases:
+    g:      [g, gm, gms, gram, grams, gr, grm]
+    kg:     [kg, kgs, kilo, kilos, kilogram, kilograms]
+    ml:     [ml, mls, millilitre, milliliter]
+    l:      [l, ltr, ltrs, litre, liter, litres, liters, lt]
+    piece:  [piece, pieces, pc, pcs, nos, no, unit, units, each]
+    bundle: [bundle, bundles, bunch, bunches, bndl]
+    punnet: [punnet, punnets, box]
+  definitions:
+    g:      {dimension: mass, factor: 1}
+    kg:     {dimension: mass, factor: 1000}
+    ml:     {dimension: volume, factor: 1}
+    l:      {dimension: volume, factor: 1000}
+    piece:  {dimension: count_piece, factor: 1}
+    bundle: {dimension: count_bundle, factor: 1}
+    punnet: {dimension: count_punnet, factor: 1}
+
+# ---------------------------------------------------------------------------
+# Data quality
+# ---------------------------------------------------------------------------
+quality:
+  placeholder_stock_threshold: 9000000   # stock >= this is a "virtually unlimited" placeholder
+  hindi_tolerance: 0.02                  # relative tolerance for the Hindi-name cross-check
+  range_inconsistency_tolerance: 0.10    # variant size may sit 10% outside a range in its name
+  collapse_catalogue_issues_over: 10     # report catalogue-wide issue types with more rows as one line
+  count_of_pack_tolerance: 0.01

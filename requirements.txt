@@ -1,0 +1,8 @@
+pandas>=2.0
+openpyxl>=3.1
+rapidfuzz>=3.0
+scipy>=1.10
+pyyaml>=6.0
+streamlit>=1.40
+pytest>=8.0
+reportlab>=4.0

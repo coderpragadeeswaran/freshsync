@@ -1,0 +1,321 @@
+# FreshSync lexicon: the domain knowledge the matcher uses.
+# Extend this file (not the code) to teach the engine new names.
+
+# ---------------------------------------------------------------------------
+# Synonyms / transliterations. canonical: [variants...]
+# Multi-word variants are replaced as whole phrases (longest first).
+# ---------------------------------------------------------------------------
+synonyms:
+  spinach: [palak, paalak, palakh, saag palak]
+  mint: [pudina, pudhina, podina]
+  cauliflower: [phool gobhi, phool gobi, phoolgobhi, phoolgobi, gobhi, gobi, cauli flower]
+  cabbage: [patta gobhi, patta gobi, band gobhi, bandh gobi]
+  beetroot: [chukandar, chukander, beet root, beet]
+  capsicum: [shimla mirch, simla mirch, bell pepper, bell peppers]
+  chilli: [chili, chilly, mirchi, hari mirch, green chilli]
+  banana: [kela, kele]
+  raw banana: [kacha kela, kachcha kela, kachha kela, plantain, vazhakkai]
+  papaya: [papita, papeeta]
+  rose apple: [panneer, jambu, chambakka]
+  coriander: [dhaniya, dhania, cilantro, kothimbir]
+  fenugreek: [methi]
+  okra: [bhindi, ladies finger, lady finger, ladyfinger]
+  brinjal: [baingan, eggplant, aubergine, begun]
+  bottle gourd: [lauki, ghiya, dudhi, louki]
+  ridge gourd: [turai, tori, jhingi, jhinga, turiya]
+  bitter gourd: [karela, karala]
+  pumpkin: [kaddu, sitaphal kaddu]
+  potato: [aloo, alu, batata]
+  onion: [pyaz, pyaaz, kanda]
+  tomato: [tamatar]
+  carrot: [gajar]
+  radish: [mooli, muli]
+  ginger: [adrak, adrakh]
+  garlic: [lahsun, lehsun]
+  lemon: [nimbu, nimboo, nimma]
+  cucumber: [kheera, khira]
+  drumstick: [moringa, sahjan, saijan, murungakkai]
+  sweet potato: [shakarkandi, shakarkand]
+  colocasia: [arbi, arvi]
+  elephant foot yam: [suran, jimikand, oal]
+  avocado: [butter fruit]
+  sapota: [chikoo, chiku, sapodilla]
+  guava: [amrood, amrud]
+  custard apple: [sitaphal, sharifa]
+  pomegranate: [anar, anaar]
+  lettuce: [salad patta]
+  curry leaf: [kadi patta, kari patta, curry patta]
+  bay leaf: [tej patta, tejpatta]
+  malabar: [malbar]        # spelling variant of the spinach variety
+  jackfruit: [kathal, katahal]
+  water apple: [jamrul]
+  apple: [seb, saib]
+
+# ---------------------------------------------------------------------------
+# Multi-word product nouns treated as a single head noun
+# ("rose apple" is not an "apple"; "banana flower" is not a "banana").
+# ---------------------------------------------------------------------------
+compounds:
+  - rose apple
+  - water apple
+  - elephant apple
+  - custard apple
+  - wood apple
+  - star fruit
+  - passion fruit
+  - dragon fruit
+  - butter fruit
+  - banana flower
+  - banana stem
+  - curry leaf
+  - bay leaf
+  - spring onion
+  - sweet potato
+  - sweet corn
+  - baby corn
+  - bottle gourd
+  - ridge gourd
+  - bitter gourd
+  - snake gourd
+  - ash gourd
+  - sponge gourd
+  - ivy gourd
+  - elephant foot yam
+  - cluster bean
+  - french bean
+  - broad bean
+  - green pea
+  - mango candy
+  - kanji drink
+
+# ---------------------------------------------------------------------------
+# Known produce head nouns (singular). Used for head-noun agreement and as the
+# vocabulary for typo correction.
+# ---------------------------------------------------------------------------
+head_nouns:
+  # vegetables
+  - spinach
+  - capsicum
+  - cauliflower
+  - cabbage
+  - broccoli
+  - beetroot
+  - carrot
+  - radish
+  - turnip
+  - potato
+  - onion
+  - tomato
+  - garlic
+  - ginger
+  - chilli
+  - brinjal
+  - okra
+  - cucumber
+  - pumpkin
+  - drumstick
+  - colocasia
+  - yam
+  - mushroom
+  - lettuce
+  - mint
+  - coriander
+  - fenugreek
+  - dill
+  - parsley
+  - celery
+  - basil
+  - rosemary
+  - thyme
+  - oregano
+  - leek
+  - zucchini
+  - asparagus
+  - kale
+  - corn
+  - pea
+  - bean
+  - lemongrass
+  - amaranth
+  - sorrel
+  - gourd
+  # fruits
+  - banana
+  - papaya
+  - apple
+  - mango
+  - grape
+  - guava
+  - orange
+  - lemon
+  - lime
+  - pomegranate
+  - pineapple
+  - watermelon
+  - muskmelon
+  - melon
+  - sapota
+  - avocado
+  - kiwi
+  - pear
+  - plum
+  - peach
+  - cherry
+  - strawberry
+  - blueberry
+  - fig
+  - date
+  - jackfruit
+  - coconut
+  - litchi
+  - mosambi
+  - tangerine
+  - amla
+  - jamun
+  - berry
+
+# ---------------------------------------------------------------------------
+# Modifier groups. Within a group, two different values on the two sides is a
+# conflict (yellow vs red). A modifier present on one side only is a soft
+# "missing modifier" penalty (baby spinach vs spinach).
+# conflict: hard -> counts as a hard conflict (blocks AUTO); soft -> penalty only.
+# missing_penalty overrides matching.penalties.modifier_missing for that group.
+# ---------------------------------------------------------------------------
+modifiers:
+  colour:
+    conflict: hard
+    values: [red, yellow, green, white, black, purple, orange, golden, pink, brown, violet]
+  ripeness:
+    conflict: hard
+    values: [raw, ripe, unripe, semi ripe]
+  size:
+    conflict: soft
+    values: [baby, mini, small, big, bigger, large, jumbo, long, round, medium]
+  variety:
+    conflict: hard
+    missing: hard         # picking a variety the farmer did not name is an assumption -> review
+    missing_penalty: 12   # "Malabar Spinach" is a different plant from "Spinach"
+    values: [malabar, karpooravalli, nendran, rajapuri, robusta, elaichi, yelakki, poovan, thai, english, chinese, alphonso, kesar, totapuri, dasheri, langra, banganapalli, safeda, royal delicious, golden delicious, kinnaur, fuji, washington]
+  form:
+    missing: hard   # a processed form on one side only (dried fig vs fig) is a different product
+    conflict: hard
+    values: [dried, dry, powder, frozen, pickled, sprouted, sprout, juice, candy, flake, chip, jam, pickle]
+
+# ---------------------------------------------------------------------------
+# Normalisation noise
+# ---------------------------------------------------------------------------
+noise:
+  # whole words removed from names before matching
+  words: [natural, naturally, organic, organically, desi, fresh, freshly, premium, local, farm, homegrown, approx, approximately, quality, best, new, special, heavy]
+  # phrases removed (before punctuation is stripped)
+  phrases:
+    - naturally grown
+    - naturally ripen
+    - naturally ripened
+    - naturally ripe
+    - chemical free
+    - pesticide free
+    - zero residue
+    - day after delivery
+    - discounted
+    - heavy discounted
+  # regular expressions removed (applied to the lower-cased NFKC text)
+  patterns:
+    - '\bfrom\s+[a-z]+(?:\s*/\s*[a-z]+)?(?:\s+[a-z]+)?'            # "from Manali", "from West Bengal"
+    - '\(\s*(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\s*[-_/&]\s*(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\s*\)'  # "(Tue-Fri)"
+    - '\b(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\s*[-_/&]\s*(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\b'
+    - 'pre-?\s*order[^()]*'                                       # "Pre-Order till 24th night"
+    - '\([^()]*refund[^()]*\)'                                    # "(25 rs refund on glass jar return)"
+    - '(?:rs\.?\s*)?\d+\s*(?:rs\.?)?\s*refund.*$'                 # trailing refund notes without brackets
+    - '\(?\s*\d+(?:st|nd|rd|th)\s+[a-z]+\s+onwards\s*\)?'          # "(31st March Onwards)"
+    - '\b\d+(?:\.\d+)?\s*(?:pc|pcs|piece|pieces|nos|kg|kgs|g|gm|gms|grams?|ml|ltr|l)\b'  # pack sizes in names: "1 pc", "500 gm"
+  # place-of-origin words treated as noise in product names
+  places: [ooty, nashik, kashmir, manali, himachal, bangalore, bengaluru, mahabaleshwar, ratnagiri, devgad, prayagraj, allahabad, bihar, kerala, malda, nagpur]   # not "shimla": shimla mirch is capsicum
+  # function words
+  stopwords: [for, with, and, of, the, in, a, an, made, per, only]
+  # nouns too generic to be a head noun on their own
+  generic_nouns: [leaf, fruit, vegetable, veggie, item, whole, bunch, pack, box, piece, combo, basket]
+  # plural -> singular exceptions (never singularised)
+  singular_exceptions: [asparagus, hummus, molasses, lemongrass, swiss, citrus, couscous, mosambi, khus, cactus]
+
+# ---------------------------------------------------------------------------
+# Quantity words in child_product_name ("ढाई सौ ग्राम" = 250 g).
+# ---------------------------------------------------------------------------
+quantity_words:
+  numbers:
+    आधा: 0.5
+    आधी: 0.5
+    पाव: 0.25
+    एक: 1
+    डेढ़: 1.5
+    डेढ: 1.5
+    दो: 2
+    ढाई: 2.5
+    तीन: 3
+    चार: 4
+    पांच: 5
+    पाँच: 5
+    छह: 6
+    छः: 6
+    छे: 6
+    सात: 7
+    आठ: 8
+    नौ: 9
+    दस: 10
+    बीस: 20
+    पच्चीस: 25
+    तीस: 30
+    चालीस: 40
+    पचास: 50
+    साठ: 60
+    पचहत्तर: 75
+    half: 0.5
+    quarter: 0.25
+    one: 1
+    two: 2
+    three: 3
+    four: 4
+    five: 5
+    ten: 10
+    twofifty: 250
+    fifty: 50
+    hundred: 100
+  adjusters:        # applied to the number that follows ("सवा दो" = 2.25, "सवा" alone = 1.25)
+    सवा: 0.25
+    पौने: -0.25
+    साढ़े: 0.5
+    साढे: 0.5
+  multipliers:
+    सौ: 100
+    दर्जन: 12
+    dozen: 12
+    हज़ार: 1000
+    हजार: 1000
+  units:
+    किलो: kg
+    ग्राम: g
+    लीटर: l
+    लिटर: l
+    मिली: ml
+    gm: g
+    gms: g
+    g: g
+    grams: g
+    kg: kg
+    kilo: kg
+    liter: l
+    litre: l
+    ltr: l
+    ml: ml
+    piece: piece
+    pieces: piece
+    pc: piece
+    pack: pack        # "One Pack": a pack count, not a size -> never contradicts quantity/unit
+    packet: pack
+    पैक: pack
+
+# ---------------------------------------------------------------------------
+# Words that typo correction must never touch (real words that happen to sit
+# close to a vocabulary entry).
+# ---------------------------------------------------------------------------
+protected_words: [paneer, papad, makhana, masala, peanut, pecan, pepper, chana, channa, flour, mawa, ghee, honey, kanji, sattu, batter, butter, jaggery, laddoo, candy, cookie, pickle, onions]

@@ -1,0 +1,4 @@
+# Learned aliases: farmer product name -> catalogue item_code.
+# Written automatically when a reviewer approves a match (apply-review or the UI).
+# The next run matches these names directly with the reason "learned from reviewer".
+aliases: {}

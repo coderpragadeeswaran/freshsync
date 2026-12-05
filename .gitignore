@@ -1,0 +1,26 @@
+# Environments
+venv/
+.venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Run artefacts
+output/
+state/
+submission.zip
+data/inbox/processed/
+data/inbox/failed/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+~$*.xlsx
